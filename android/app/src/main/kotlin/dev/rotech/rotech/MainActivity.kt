@@ -16,6 +16,14 @@ import java.util.UUID
 
 @SuppressLint("MissingPermission")
 class MainActivity : FlutterActivity() {
+    private val personal by lazy { Personal(this) }
+    private var transfer:MethodChannel.Result?=null
+    private var image=byteArrayOf()
+    private var digest=""
+    private var offset=0
+    private var chunk=0
+    private var phase=0
+    private val transferTimeout=Runnable { close("Transfer timed out") }
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var bridge: MethodChannel
     private val prefs by lazy { getSharedPreferences("remote", MODE_PRIVATE) }
@@ -36,8 +44,29 @@ class MainActivity : FlutterActivity() {
             try {
                 when(call.method) {
                     "load" -> return@setMethodCallHandler result.success(mapOf(
+                        "locked" to personal.locked, "photo" to personal.photo,
                         "config" to prefs.getString("config",null),
                         "version" to packageManager.getPackageInfo(packageName,0).versionName))
+                    "pin" -> return@setMethodCallHandler result.success(personal.pin(
+                        call.argument<String>("old"),call.argument<String>("next")))
+                    "pick" -> return@setMethodCallHandler personal.pick(result)
+                    "clear" -> personal.clear()
+                    "shortcut" -> return@setMethodCallHandler result.success(personal.shortcut())
+                    "ota" -> {
+                        val g=link
+                        if(g==null || tx==null || busy || transfer!=null ||
+                            g.getService(uuid(0))?.getCharacteristic(uuid(3))==null)
+                            return@setMethodCallHandler result.error("ota","Reconnect an OTA-capable robot",null)
+                        val data=call.argument<ByteArray>("image")!!
+                        val hash=java.security.MessageDigest.getInstance("SHA-256").digest(data)
+                            .joinToString("") { "%02x".format(it.toInt() and 255) }
+                        if(hash!=call.argument<String>("hash") || (data[0].toInt() and 255) != 233)
+                            return@setMethodCallHandler result.error("ota","Firmware verification failed",null)
+                        image=data; digest=hash; transfer=result; offset=0; phase=0
+                        renew()
+                        if(!g.requestMtu(247)) close("MTU request failed")
+                        return@setMethodCallHandler
+                    }
                     "save" -> prefs.edit().putString("config",call.arguments as String).apply()
                     "icon" -> {
                         val id = call.arguments as Int
@@ -73,12 +102,50 @@ class MainActivity : FlutterActivity() {
             else close("Bluetooth permission needed")
         }
     }
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
+        if(requestCode==72) personal.picked(if(resultCode==RESULT_OK) data?.data else null)
+        else super.onActivityResult(requestCode,resultCode,data)
+    }
+    private fun renew() {
+        ui.removeCallbacks(transferTimeout)
+        ui.postDelayed(transferTimeout,12000)
+    }
+    private fun finishTransfer(error:String?) {
+        ui.removeCallbacks(transferTimeout)
+        val r=transfer
+        transfer=null
+        image=byteArrayOf()
+        if(error==null) r?.success(null) else r?.error("ota",error,null)
+    }
+    private fun writeOta(g:BluetoothGatt,bytes:ByteArray) {
+        val c=g.getService(uuid(0))?.getCharacteristic(uuid(3)) ?: return close("OTA missing")
+        renew()
+        c.value=bytes
+        if(!g.writeCharacteristic(c)) close("Transfer failed")
+    }
+    private fun next(g:BluetoothGatt) {
+        if(offset==image.size) {
+            phase=3
+            writeOta(g,byteArrayOf(3))
+            return
+        }
+        val end=minOf(offset+chunk,image.size)
+        val packet=ByteArray(1+end-offset)
+        packet[0]=2
+        image.copyInto(packet,1,offset,end)
+        if(offset==0 || end*100/image.size!=offset*100/image.size)
+            bridge.invokeMethod("progress",offset*100/image.size)
+        offset=end
+        phase=2
+        writeOta(g,packet)
+    }
     private fun state(value:String) = bridge.invokeMethod("status",value)
     private fun stopScan() {
         scan?.let { runCatching { scanner?.stopScan(it) } }
         scan=null
     }
     private fun close(message:String) {
+        finishTransfer(message)
         ui.removeCallbacks(timeout)
         ui.removeCallbacks(stalled)
         stopScan()
@@ -115,6 +182,7 @@ class MainActivity : FlutterActivity() {
         } catch(e:Exception) { close("Bluetooth unavailable") }
     }
     private fun send(bytes:ByteArray) {
+        if(transfer!=null) return
         val c=tx ?: return
         if(busy) { pending=bytes; return }
         c.value=bytes
@@ -150,14 +218,45 @@ class MainActivity : FlutterActivity() {
                 state("Connected")
             }
         }
+        override fun onMtuChanged(g:BluetoothGatt,mtu:Int,s:Int)=onLink(g) {
+            if(transfer!=null && phase==0) {
+                if(s!=0 || mtu<72) close("BLE packet size too small")
+                else {
+                    chunk=minOf(240,mtu-4)
+                    phase=1
+                    writeOta(g,java.nio.ByteBuffer.allocate(69).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .put(1.toByte()).putInt(image.size).put(digest.toByteArray()).array())
+                }
+            }
+        }
+        override fun onCharacteristicRead(g:BluetoothGatt,c:BluetoothGattCharacteristic,s:Int)=onLink(g) {
+            if(transfer!=null && c.uuid==uuid(3)) {
+                val code=c.value?.firstOrNull()?.toInt()
+                when {
+                    s!=0 -> close("Status read failed")
+                    code==4 -> close("Hold BOOT when starting the transfer")
+                    phase==1 && code==1 -> next(g)
+                    phase==3 && code==2 -> { finishTransfer(null); close("Rebooting robot") }
+                    else -> close("Robot rejected the firmware")
+                }
+            }
+        }
         override fun onCharacteristicWrite(g:BluetoothGatt,c:BluetoothGattCharacteristic,s:Int) = onLink(g) {
+            if(c.uuid==uuid(3)) {
+                if(s!=0 || transfer==null) close("OTA write failed")
+                else if(phase==2) next(g)
+                else if(!g.readCharacteristic(c)) close("OTA status unavailable")
+                return@onLink
+            }
             ui.removeCallbacks(stalled)
             busy=false
             if(s!=0) close("Write failed")
             else pending?.let { pending=null; send(it) }
         }
         override fun onCharacteristicChanged(g:BluetoothGatt,c:BluetoothGattCharacteristic) = onLink(g) {
-            bridge.invokeMethod("battery",c.value[0].toInt() and 255)
+            val data=c.value ?: return@onLink
+            bridge.invokeMethod("battery",data[0].toInt() and 255)
+            if(data.size>1) bridge.invokeMethod("version",String(data,1,data.size-1,Charsets.US_ASCII))
         }
     }
     override fun onPause() {

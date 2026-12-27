@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'config.dart';
+import 'updates.dart';
+import 'lock.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -35,17 +37,22 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
     bridge.setMethodCallHandler((call) async {
       if (!mounted) return;
       if (call.method == 'status') {
+        firmware.value = null;
         stop(send: false);
         setState(() {
           status = call.arguments;
           battery = null;
         });
+      } else if (call.method == 'progress') {
+        progress.value = call.arguments;
+      } else if (call.method == 'version' && online) {
+        firmware.value = call.arguments;
       } else if (call.method == 'battery' && online) {
         final n = call.arguments as int;
         setState(() => battery = n <= 100 ? n : null);
       }
     });
-    if (c.auto && validRepo(c.repo)) {
+    if (c.auto) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) check(nav.currentState!.overlay!.context, automatic: true);
       });
@@ -66,11 +73,14 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
   }
 
   Future<void> check(BuildContext ctx, {bool automatic = false}) async {
-    final repo = c.repo;
     try {
-      final tag = await latest(repo);
+      final release = await latest();
+      final String tag = release['tag_name'];
+      final apk = (release['assets'] as List).where(
+        (a) => RegExp(r'^Rotech-[\d.]+(-debug)?\.apk$').hasMatch(a['name']),
+      );
+      final url = apk.isEmpty ? null : assetUrl(release, apk.first['name']);
       if (!ctx.mounted ||
-          repo != c.repo ||
           automatic && (online || busy || nav.currentState!.canPop())) {
         return;
       }
@@ -86,9 +96,7 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
         context: ctx,
         builder: (d) => AlertDialog(
           title: const Text('Update available'),
-          content: Text(
-            'Rotech $tag is available from $repo. You have v${c.version}.',
-          ),
+          content: Text('Rotech $tag is available. You have v${c.version}.'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(d),
@@ -96,7 +104,7 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
             ),
             FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('View release'),
+              child: Text(url == null ? 'View release' : 'Download APK'),
             ),
           ],
         ),
@@ -104,7 +112,7 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
       if (open == true) {
         await bridge.invokeMethod(
           'open',
-          'https://github.com/$repo/releases/tag/$tag',
+          url ?? 'https://github.com/$repo/releases/tag/$tag',
         );
       }
     } catch (_) {
@@ -134,12 +142,16 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
   void transmit() => call(
     'send',
     Uint8List.fromList([
-      pressed == null ? 83 : codes.codeUnitAt(c.mapping[pressed!]),
+      pressed == null ? 83 : c.mapping[pressed!].codeUnitAt(0),
       pressed == null ? 0 : c.speed,
+      if (pressed != null &&
+          firmware.value != null &&
+          !codes.contains(c.mapping[pressed!]))
+        codes.codeUnitAt(pressed!),
     ]),
   );
   void start(int i, int id) {
-    if (!online || pressed != null) return;
+    if (!online || pressed != null || progress.value != null) return;
     setState(() {
       pressed = i;
       pointer = id;
@@ -167,7 +179,7 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
       child: Padding(
         padding: const EdgeInsets.all(4),
         child: Semantics(
-          label: '${actions[i]} button, hold for ${actions[c.mapping[i]]}',
+          label: '${actions[i]} button, hold for ${c.describe(i)}',
           button: true,
           enabled: online,
           child: LayoutBuilder(
@@ -262,7 +274,7 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
             label('DRIVE'),
             const Spacer(),
             Text(
-              pressed == null ? 'Hold to move' : actions[c.mapping[pressed!]],
+              pressed == null ? 'Hold to move' : c.describe(pressed!),
               style: TextStyle(color: accent, fontWeight: FontWeight.bold),
             ),
           ],
@@ -406,11 +418,16 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
                       children: [
                         Row(
                           children: [
-                            Icon(
-                              Icons.smart_toy_rounded,
-                              size: 34,
-                              color: accent,
-                            ),
+                            c.photo != null
+                                ? CircleAvatar(
+                                    radius: 18,
+                                    backgroundImage: MemoryImage(c.photo!),
+                                  )
+                                : Icon(
+                                    Icons.smart_toy_rounded,
+                                    size: 34,
+                                    color: accent,
+                                  ),
                             const SizedBox(width: 10),
                             const Text(
                               'ROTECH',
@@ -431,16 +448,29 @@ class _RotechState extends State<Rotech> with WidgetsBindingObserver {
                             Text(battery == null ? '— %' : '$battery%'),
                             IconButton(
                               tooltip: 'Settings',
-                              onPressed: () {
+                              onPressed: () async {
                                 stop();
+                                if (!await unlock(context, exists: c.locked) ||
+                                    !context.mounted) {
+                                  return;
+                                }
+                                c.locked = true;
                                 Navigator.push(
                                   context,
                                   MaterialPageRoute(
-                                    builder: (_) => Settings(
-                                      c,
-                                      () => setState(() {}),
-                                      (ctx) => check(ctx),
-                                    ),
+                                    builder: (_) =>
+                                        ValueListenableBuilder<int?>(
+                                          valueListenable: progress,
+                                          child: Settings(
+                                            c,
+                                            () => setState(() {}),
+                                            (ctx) => check(ctx),
+                                          ),
+                                          builder: (_, p, child) => PopScope(
+                                            canPop: p == null,
+                                            child: child!,
+                                          ),
+                                        ),
                                   ),
                                 );
                               },

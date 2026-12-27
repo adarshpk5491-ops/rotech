@@ -1,5 +1,6 @@
 // Rotech • classic ESP32 DevKit, Arduino-ESP32 3.x
 #include <Arduino.h>
+#include <Update.h>
 #include <BLEDevice.h>
 #include <BLE2902.h>
 #include <BLEServer.h>
@@ -19,6 +20,54 @@ bool connected = false, advertiseAgain = false;
 char action = 'S';
 int powerPct = 0;
 uint32_t received = 0;
+
+constexpr char OTA[] = "927a1003-6e3c-46f3-8175-741212ae7200";
+constexpr char VERSION[] = "1.1.0";
+SemaphoreHandle_t updateLock;
+volatile bool updating = false;
+uint32_t lastPacket=0, rebootAt=0;
+uint8_t resultCode=0; // 1 receiving, 2 verified, 3 error, 4 BOOT not held
+uint32_t remaining=0;
+void cancelTransfer() {
+  if (Update.isRunning()) Update.abort();
+  resultCode=3;
+  updating=false;
+}
+class Firmware : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *c) override {
+    xSemaphoreTake(updateLock,portMAX_DELAY);
+    c->setValue(&resultCode,1);
+    xSemaphoreGive(updateLock);
+  }
+  void onWrite(BLECharacteristic *c) override {
+    xSemaphoreTake(updateLock,portMAX_DELAY);
+    uint8_t *b=c->getData();
+    size_t n=c->getLength();
+    if(rebootAt) { xSemaphoreGive(updateLock); return; }
+    if(n==69 && b[0]==1 && !updating) {
+      if(digitalRead(0)!=LOW) resultCode=4;
+      else {
+        portENTER_CRITICAL(&guard);
+        action='S'; updating=true;
+        portEXIT_CRITICAL(&guard);
+        memcpy(&remaining,b+1,4);
+        char hash[65]={};
+        memcpy(hash,b+5,64);
+        if(remaining<1024 || remaining>0x1E0000 || !Update.begin(remaining)
+            || !Update.setSHA256(hash)) cancelTransfer();
+        else resultCode=1;
+      }
+    } else if(n>1 && b[0]==2 && updating && n-1<=remaining) {
+      if(Update.write(b+1,n-1)!=n-1) cancelTransfer();
+      else remaining-=n-1;
+    } else if(n==1 && b[0]==3 && updating && remaining==0 && Update.end()) {
+      resultCode=2;
+      rebootAt=millis()+2500;
+    } else cancelTransfer();
+    lastPacket=millis();
+    xSemaphoreGive(updateLock);
+  }
+};
 
 class Link : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
@@ -40,13 +89,18 @@ class Commands : public BLECharacteristicCallbacks {
     auto data = c->getValue();
     char code = 'S';
     int speed = 0;
-    if (data.length()==2 && data[0] && strchr("FBLRUDIJ<>S", data[0]) &&
+    // Extended frames carry the user's letter and a fallback for new aliases.
+    if(data.length()==3 && data[0]>=33 && data[0]<=126 && data[0]!='S' &&
+       data[2] && strchr("FBLRUDIJ<>",data[2]) && uint8_t(data[1])<=100) {
+      code=strchr("FBLRUDIJ<>",data[0]) ? data[0] : data[2];
+      speed=uint8_t(data[1]);
+    } else if (data.length()==2 && data[0] && strchr("FBLRUDIJ<>S", data[0]) &&
         uint8_t(data[1]) <= 100) {
       code = data[0];
       speed = uint8_t(data[1]);
     }
     portENTER_CRITICAL(&guard);
-    action = code;
+    action = updating ? 'S' : code;
     powerPct = speed;
     received = millis();
     portEXIT_CRITICAL(&guard);
@@ -71,7 +125,11 @@ void setup() {
     if(!ledcAttachChannel(joints[i],50,16,i)) return;
     positionJoint(i);
   }
+  pinMode(0,INPUT_PULLUP);
+  updateLock=xSemaphoreCreateMutex();
+  if(!updateLock) return;
   BLEDevice::init("Rotech");
+  BLEDevice::setMTU(247); // Allow the 69-byte OTA header and 240-byte chunks.
   auto server = BLEDevice::createServer();
   server->setCallbacks(new Link());
   auto service = server->createService(SERVICE);
@@ -80,6 +138,9 @@ void setup() {
   battery = service->createCharacteristic(BATTERY,
     BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   battery->addDescriptor(new BLE2902());
+  auto ota=service->createCharacteristic(OTA,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_READ);
+  ota->setCallbacks(new Firmware());
   service->start();
   auto adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(SERVICE);
@@ -92,7 +153,7 @@ void loop() {
   bool online = connected, restart = advertiseAgain;
   advertiseAgain = false;
   uint32_t now = millis();
-  if(!online || now-received>=350) action='S';
+  if(updating || !online || now-received>=350) action='S';
   char cmd = action;
   int pct = powerPct;
   portEXIT_CRITICAL(&guard);
@@ -111,6 +172,13 @@ void loop() {
       positionJoint(index);
     }
   }
+  if(xSemaphoreTake(updateLock,0)==pdTRUE) {
+    if(rebootAt && int32_t(millis()-rebootAt)>=0 && digitalRead(0)==HIGH)
+      ESP.restart();
+    if(updating && !rebootAt && (!online || millis()-lastPacket>15000))
+      cancelTransfer();
+    xSemaphoreGive(updateLock);
+  }
   if(restart) BLEDevice::startAdvertising();
   if(now-sample>=1000) {
     sample=now;
@@ -118,7 +186,9 @@ void loop() {
     for(int i=0;i<16;i++) sum+=analogReadMilliVolts(sense);
     int mv=round(sum*divider/16);
     uint8_t level=mv<4000 || mv>8700 ? 255 : constrain((mv-6400)/20,0,100);
-    battery->setValue(&level,1);
+    uint8_t telemetry[sizeof(VERSION)]={level};
+    memcpy(telemetry+1,VERSION,sizeof(VERSION)-1);
+    battery->setValue(telemetry,sizeof(telemetry));
     if(online) battery->notify();
   }
   delay(5);

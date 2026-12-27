@@ -1,5 +1,7 @@
 import 'dart:convert';
-import 'dart:io';
+
+import 'lock.dart';
+import 'updates.dart';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -22,65 +24,35 @@ const actions = [
   'Head right',
 ];
 const codes = 'FBLRUDIJ<>';
-const repoKey = String.fromEnvironment(
-  'GITHUB_REPO',
-  defaultValue: 'adarshpk5491-ops/rotech',
-);
-bool validRepo(String s) =>
-    RegExp(r'^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$').hasMatch(s);
-bool newer(String tag, String installed) {
-  List<int>? parts(String s) {
-    if (!RegExp(r'^v?\d+\.\d+\.\d+$').hasMatch(s)) return null;
-    return s.replaceFirst('v', '').split('.').map(int.parse).toList();
-  }
-
-  final a = parts(tag), b = parts(installed);
-  if (a == null || b == null) return false;
-  for (int i = 0; i < 3; i++) {
-    if (a[i] != b[i]) return a[i] > b[i];
-  }
-  return false;
-}
-
-Future<String> latest(String repo) async {
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
-  try {
-    final req = await client.getUrl(
-      Uri.https('api.github.com', '/repos/$repo/releases/latest'),
-    );
-    req.headers.set('User-Agent', 'Rotech-Android');
-    final res = await req.close().timeout(const Duration(seconds: 10));
-    if (res.statusCode != 200) {
-      throw HttpException('GitHub returned ${res.statusCode}');
-    }
-    return jsonDecode(
-          await res
-              .transform(utf8.decoder)
-              .join()
-              .timeout(const Duration(seconds: 10)),
-        )['tag_name']
-        as String;
-  } finally {
-    client.close(force: true);
-  }
-}
 
 class Config {
   int icon = 0, speed = 50;
   bool auto = true, haptic = true;
-  String repo = repoKey, version = '1.0.0';
-  List<int> mapping = List.generate(10, (i) => i);
+  String version = '1.1.0';
+  bool locked = false;
+  Uint8List? photo;
+  List<String> mapping = codes.split('');
+  String describe(int i) {
+    final index = codes.indexOf(mapping[i]);
+    return index < 0 ? '${actions[i]} • ${mapping[i]}' : actions[index];
+  }
+
   Future<void> load() async {
     final data = await bridge.invokeMapMethod<String, dynamic>('load');
+    locked = data?['locked'] ?? false;
+    photo = data?['photo'];
     version = data?['version'] ?? version;
     if (data?['config'] == null) return;
     final j = jsonDecode(data!['config']);
     icon = j['icon'];
     speed = j['speed'];
     auto = j['auto'];
-    repo = j['repo'];
+
     haptic = j['haptic'];
-    mapping = List<int>.from(j['mapping']);
+    mapping = [
+      for (final entry in j['mapping'])
+        entry is int ? codes[entry] : entry as String,
+    ];
   }
 
   Future<void> save() => bridge.invokeMethod(
@@ -90,7 +62,7 @@ class Config {
       'speed': speed,
       'auto': auto,
       'haptic': haptic,
-      'repo': repo,
+
       'mapping': mapping,
     }),
   );
@@ -107,12 +79,36 @@ class Settings extends StatefulWidget {
 
 class _SettingsState extends State<Settings> {
   Config get c => widget.c;
-  late final repo = TextEditingController(text: c.repo);
+  late final inputs = [
+    for (final key in c.mapping) TextEditingController(text: key),
+  ];
   bool checking = false;
   @override
   void dispose() {
-    repo.dispose();
+    for (final input in inputs) {
+      input.dispose();
+    }
     super.dispose();
+  }
+
+  void note(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  Future<void> picture(String method) async {
+    try {
+      final result = await bridge.invokeMethod(method);
+      if (!mounted) return;
+      if (method == 'shortcut') {
+        note(
+          result == true
+              ? 'Shortcut requested'
+              : 'This launcher does not support pinning',
+        );
+      } else if (result != null || method == 'clear') {
+        update(() => c.photo = result);
+      }
+    } catch (_) {
+      if (mounted) note('Could not apply this image');
+    }
   }
 
   void update(VoidCallback edit) {
@@ -135,14 +131,46 @@ class _SettingsState extends State<Settings> {
   );
   @override
   Widget build(BuildContext context) {
-    final ok = validRepo(repo.text.trim());
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 36),
           children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.lock_outline),
+              title: const Text('Change settings PIN'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => unlock(context, exists: true, change: true),
+            ),
             title('APP ICON & ACCENT'),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: c.photo == null
+                  ? const Icon(Icons.photo_outlined)
+                  : CircleAvatar(backgroundImage: MemoryImage(c.photo!)),
+              title: const Text('Choose from gallery'),
+              subtitle: const Text('Dashboard and home-screen shortcut'),
+              onTap: () => picture('pick'),
+            ),
+            if (c.photo != null)
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => picture('shortcut'),
+                      child: const Text('Pin to home screen'),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Remove photo',
+                    onPressed: () => picture('clear'),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+            const Text('App drawer icon'),
             Row(
               children: [
                 for (int i = 0; i < 3; i++)
@@ -186,44 +214,66 @@ class _SettingsState extends State<Settings> {
             ExpansionTile(
               tilePadding: EdgeInsets.zero,
               title: const Text('Button assignments'),
-              subtitle: const Text('Choose the action sent while held'),
+              subtitle: const Text(
+                'Type one character per button. S is reserved for STOP.',
+              ),
               children: [
                 for (int i = 0; i < 10; i++)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(actions[i]),
-                    trailing: DropdownButton<int>(
-                      value: c.mapping[i],
-                      items: [
-                        for (int j = 0; j < 10; j++)
-                          DropdownMenuItem(value: j, child: Text(actions[j])),
-                      ],
-                      onChanged: (v) => update(() => c.mapping[i] = v!),
+                    subtitle: Text('Default  ${codes[i]}'),
+                    trailing: SizedBox(
+                      width: 76,
+                      child: TextField(
+                        controller: inputs[i],
+                        textAlign: TextAlign.center,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        onTap: () => inputs[i].selection = TextSelection(
+                          baseOffset: 0,
+                          extentOffset: inputs[i].text.length,
+                        ),
+                        inputFormatters: [
+                          FilteringTextInputFormatter.allow(
+                            RegExp(r'[!-RT-~]'),
+                          ),
+                          LengthLimitingTextInputFormatter(1),
+                        ],
+                        decoration: const InputDecoration(
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (v) {
+                          if (v.isNotEmpty) update(() => c.mapping[i] = v);
+                        },
+                        onEditingComplete: () {
+                          if (inputs[i].text.isEmpty) {
+                            inputs[i].text = c.mapping[i];
+                          }
+                          FocusScope.of(context).unfocus();
+                        },
+                        onTapOutside: (_) {
+                          if (inputs[i].text.isEmpty) {
+                            inputs[i].text = c.mapping[i];
+                          }
+                        },
+                      ),
                     ),
                   ),
                 TextButton(
-                  onPressed: () =>
-                      update(() => c.mapping = List.generate(10, (i) => i)),
+                  onPressed: () => update(() {
+                    c.mapping = codes.split('');
+                    for (int i = 0; i < 10; i++) {
+                      inputs[i].text = codes[i];
+                    }
+                  }),
                   child: const Text('Restore defaults'),
                 ),
               ],
             ),
             title('SOFTWARE UPDATES'),
-            Text('Rotech  •  v${c.version}'),
-            const SizedBox(height: 16),
-            TextField(
-              controller: repo,
-              autocorrect: false,
-              decoration: InputDecoration(
-                labelText: 'GitHub repository',
-                hintText: 'owner/repository',
-                border: const OutlineInputBorder(),
-                errorText: ok || repo.text.isEmpty
-                    ? null
-                    : 'Enter owner/repository',
-              ),
-              onChanged: (v) => update(() => c.repo = v.trim()),
-            ),
+            Text('Rotech • v${c.version}'),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Check on startup'),
@@ -231,7 +281,7 @@ class _SettingsState extends State<Settings> {
               onChanged: (v) => update(() => c.auto = v),
             ),
             FilledButton.tonal(
-              onPressed: !ok || checking
+              onPressed: checking
                   ? null
                   : () async {
                       setState(() => checking = true);
@@ -240,6 +290,8 @@ class _SettingsState extends State<Settings> {
                     },
               child: Text(checking ? 'Checking…' : 'Check for updates'),
             ),
+            const SizedBox(height: 24),
+            const RobotUpdate(),
           ],
         ),
       ),
