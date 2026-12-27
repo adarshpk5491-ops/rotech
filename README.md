@@ -28,7 +28,7 @@ Battery sensing assumes a 2S lithium-ion pack. Connect pack positive through 30 
 
 Choose a mint, violet or amber launcher icon and interface accent. Button assignments map each of the ten controls to a firmware action. STOP stays fixed. Speed adjusts motor PWM and servo step size. Settings persist locally.
 
-Enter a public GitHub owner/repository under Settings or build with --dart-define=GITHUB_REPO=owner/repository. Publish a stable GitHub Release tagged v1.0.1 or 1.0.1 for example. Increment both version fields in pubspec.yaml and attach the corresponding signed APK. Use a consistent private signing key for distribution. The generated Android template uses debug signing for local builds. The app compares three numeric version components on startup or on demand and offers to open the release page. No automatic installation or firmware update occurs.
+New builds default to adarshpk5491-ops/rotech. For the [v1.0.0 Android test build](https://github.com/adarshpk5491-ops/rotech/releases/tag/v1.0.0), enter adarshpk5491-ops/rotech in Settings. Override the repository in Settings or build with --dart-define=GITHUB_REPO=owner/repository. Publish a stable GitHub Release tagged v1.0.1 or 1.0.1 for example. Increment both version fields in pubspec.yaml and attach the corresponding signed APK. Use a consistent private signing key for distribution. The generated Android template uses debug signing for local builds. The app compares three numeric version components on startup or on demand and offers to open the release page. No automatic installation or firmware update occurs.
 
 ## BLE protocol
 

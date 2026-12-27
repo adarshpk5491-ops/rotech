@@ -22,7 +22,10 @@ const actions = [
   'Head right',
 ];
 const codes = 'FBLRUDIJ<>';
-const repoKey = String.fromEnvironment('GITHUB_REPO');
+const repoKey = String.fromEnvironment(
+  'GITHUB_REPO',
+  defaultValue: 'adarshpk5491-ops/rotech',
+);
 bool validRepo(String s) =>
     RegExp(r'^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$').hasMatch(s);
 bool newer(String tag, String installed) {
